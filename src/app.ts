@@ -2,6 +2,7 @@ import express from "express";
 import type { Application, Request, Response } from "express";
 import cors from "cors";
 import { notFoundHandler, globalErrorHandler } from "./middlewares/error.middleware.js";
+import { verifyAdmin, verifyToken } from "./middlewares/auth.middleware.js";
 
 const app: Application = express();
 
@@ -51,6 +52,15 @@ app.get("/api/health", (_req: Request, res: Response) => {
         status: "healthy",
         uptime: process.uptime(),
     });
+});
+
+// Protected middleware smoke-test routes
+app.get("/api/auth-check", verifyToken, (req: Request, res: Response) => {
+    res.status(200).json({ success: true, user: req.user });
+});
+
+app.get("/api/admin-check", verifyToken, verifyAdmin, (req: Request, res: Response) => {
+    res.status(200).json({ success: true, message: "Welcome Admin", user: req.user });
 });
 
 // TODO: Modular feature routes will be mounted here in the upcoming steps

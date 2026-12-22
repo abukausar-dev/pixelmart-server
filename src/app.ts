@@ -3,6 +3,8 @@ import type { Application, Request, Response } from "express";
 import cors from "cors";
 import { notFoundHandler, globalErrorHandler } from "./middlewares/error.middleware.js";
 import { verifyAdmin, verifyToken } from "./middlewares/auth.middleware.js";
+import productRoutes from "./modules/product/product.routes.js";
+import categoryRoutes from "./modules/category/category.routes.js";
 
 const app: Application = express();
 
@@ -63,7 +65,9 @@ app.get("/api/admin-check", verifyToken, verifyAdmin, (req: Request, res: Respon
     res.status(200).json({ success: true, message: "Welcome Admin", user: req.user });
 });
 
-// TODO: Modular feature routes will be mounted here in the upcoming steps
+// Modular feature routes 
+app.use("/api/categories", categoryRoutes);
+app.use("/api/products", productRoutes);
 
 // 404 & Global Error Handlers (must always be registered last)
 app.use(notFoundHandler);

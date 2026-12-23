@@ -6,6 +6,7 @@ import { verifyAdmin, verifyToken } from "./middlewares/auth.middleware.js";
 import productRoutes from "./modules/product/product.routes.js";
 import categoryRoutes from "./modules/category/category.routes.js";
 import userRoutes from "./modules/user/user.routes.js";
+import reviewRoutes from "./modules/review/review.routes.js";
 
 const app: Application = express();
 
@@ -70,6 +71,7 @@ app.get("/api/admin-check", verifyToken, verifyAdmin, (req: Request, res: Respon
 app.use("/api/categories", categoryRoutes);
 app.use("/api/products", productRoutes);
 app.use("/api/users", userRoutes);
+app.use("/api/reviews", reviewRoutes);
 
 // 404 & Global Error Handlers (must always be registered last)
 app.use(notFoundHandler);

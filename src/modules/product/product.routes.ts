@@ -15,6 +15,7 @@ import {
     moderateProduct,
     updateSellerProduct,
 } from "./product.controller.js";
+import { downloadPurchasedProduct } from "../order/order.controller.js";
 
 const router: Router = Router();
 
@@ -31,6 +32,9 @@ router.delete("/:id", verifyToken, verifySeller, deleteSellerProduct);
 // Admin protected routes (placed before /:id)
 router.get("/admin/all", verifyToken, verifyAdmin, getAdminProducts);
 router.patch("/admin/:id/status", verifyToken, verifyAdmin, moderateProduct);
+
+// Protected digital asset download (paid purchasers only — placed before /:id)
+router.get("/:id/download", verifyToken, downloadPurchasedProduct);
 
 // Public single product details (dynamic :id must be last)
 router.get("/:id", getProductById);

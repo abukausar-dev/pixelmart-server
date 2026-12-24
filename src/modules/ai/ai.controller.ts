@@ -13,6 +13,7 @@ interface CatalogProduct {
     sellerName: string;
     fileType: string;
     fileSize: string;
+    version: string;
     price: number;
     discountPrice?: number | null;
     effectivePrice: number;
@@ -22,37 +23,261 @@ interface CatalogProduct {
     totalSales: number;
 }
 
-interface AiRecommendationPick {
-    productId: string;
-    reason: string;
+interface ActiveCouponContext {
+    code: string;
+    discountPercent: number;
+    categoryName: string;
+    expiresAt?: string | null;
 }
 
-interface AiParsedResponse {
-    summary: string;
-    recommendations: AiRecommendationPick[];
+interface CreatorContext {
+    id: string;
+    name: string;
+    storeName: string;
+    isVerified: boolean;
+}
+
+interface MarketplaceContext {
+    products: CatalogProduct[];
+    categories: string[];
+    activeCoupons: ActiveCouponContext[];
+    creators: CreatorContext[];
+    totalVerifiedReviews: number;
+}
+
+interface ChatMessageInput {
+    role: "user" | "assistant";
+    content: string;
+}
+
+interface AiChatParsed {
+    reply: string;
+    recommendedProductIds: string[];
 }
 
 /**
- * Deterministic keyword/category/budget scoring fallback when AI_API_KEY
- * is missing, rate-limited, or temporarily unavailable.
+ * Loads live public marketplace context from MongoDB across approved products,
+ * active categories & coupons, verified creators, and review stats.
  */
-const buildSmartFallback = (
-    query: string,
-    catalog: CatalogProduct[],
-    budget?: number
-): AiParsedResponse => {
-    const tokens = query
-        .toLowerCase()
-        .split(/[^a-z0-9]+/)
-        .filter((t) => t.length >= 2);
+const loadMarketplaceContext = async (): Promise<MarketplaceContext> => {
+    const { products, categories, users, reviews } = getCollections();
+    const now = new Date();
 
-    const scored = catalog.map((prod) => {
+    const [rawProducts, rawCategories, rawSellers, totalVerifiedReviews] =
+        await Promise.all([
+            products
+                .find(
+                    { status: "approved" },
+                    {
+                        projection: {
+                            title: 1,
+                            categoryName: 1,
+                            categorySlug: 1,
+                            shortDescription: 1,
+                            thumbnail: 1,
+                            sellerId: 1,
+                            sellerName: 1,
+                            fileType: 1,
+                            fileSize: 1,
+                            version: 1,
+                            price: 1,
+                            discountPrice: 1,
+                            tags: 1,
+                            averageRating: 1,
+                            reviewCount: 1,
+                            totalSales: 1,
+                        },
+                    }
+                )
+                .sort({ totalSales: -1, averageRating: -1 })
+                .limit(60)
+                .toArray(),
+            categories
+                .find(
+                    { isActive: true },
+                    { projection: { name: 1, coupons: 1 } }
+                )
+                .toArray(),
+            users
+                .find(
+                    { role: "seller", status: { $ne: "blocked" } },
+                    {
+                        projection: {
+                            name: 1,
+                            sellerApplication: 1,
+                            sellerVerification: 1,
+                        },
+                    }
+                )
+                .limit(30)
+                .toArray(),
+            reviews.countDocuments({ isHidden: { $ne: true } }),
+        ]);
+
+    const catalogProducts: CatalogProduct[] = rawProducts.map((p) => {
+        const regularPrice = Number(p.price) || 0;
+        const discount =
+            typeof p.discountPrice === "number" && p.discountPrice > 0
+                ? p.discountPrice
+                : null;
+        return {
+            _id: p._id.toString(),
+            title: String(p.title || ""),
+            categoryName: String(p.categoryName || ""),
+            categorySlug: String(p.categorySlug || ""),
+            shortDescription: String(p.shortDescription || ""),
+            thumbnail: String(p.thumbnail || ""),
+            sellerId: String(p.sellerId || ""),
+            sellerName: String(p.sellerName || ""),
+            fileType: String(p.fileType || "ZIP"),
+            fileSize: String(p.fileSize || ""),
+            version: String(p.version || "1.0.0"),
+            price: regularPrice,
+            discountPrice: discount,
+            effectivePrice: discount ?? regularPrice,
+            tags: Array.isArray(p.tags) ? p.tags.map(String) : [],
+            averageRating: Number(p.averageRating) || 0,
+            reviewCount: Number(p.reviewCount) || 0,
+            totalSales: Number(p.totalSales) || 0,
+        };
+    });
+
+    const activeCoupons: ActiveCouponContext[] = [];
+    const categoryNames: string[] = [];
+
+    for (const cat of rawCategories) {
+        const catName = String(cat.name || "");
+        if (catName) categoryNames.push(catName);
+        if (Array.isArray(cat.coupons)) {
+            for (const c of cat.coupons as Array<{
+                code?: string;
+                discountPercent?: number;
+                isActive?: boolean;
+                expiresAt?: Date | string | null;
+            }>) {
+                const isExpired =
+                    c.expiresAt && new Date(c.expiresAt).getTime() < now.getTime();
+                if (c.code && c.isActive !== false && !isExpired) {
+                    activeCoupons.push({
+                        code: String(c.code),
+                        discountPercent: Number(c.discountPercent) || 0,
+                        categoryName: catName,
+                        expiresAt: c.expiresAt
+                            ? (new Date(c.expiresAt).toISOString().split("T")[0] ?? null)
+                            : null,
+                    });
+                }
+            }
+        }
+    }
+
+    const creators: CreatorContext[] = rawSellers.map((s) => ({
+        id: s._id.toString(),
+        name: String(s.name || ""),
+        storeName: String(
+            (s.sellerApplication as { storeName?: string } | undefined)?.storeName ||
+                s.name ||
+                ""
+        ),
+        isVerified: Boolean(
+            (s.sellerVerification as { isVerified?: boolean } | undefined)?.isVerified
+        ),
+    }));
+
+    return {
+        products: catalogProducts,
+        categories: categoryNames,
+        activeCoupons,
+        creators,
+        totalVerifiedReviews,
+    };
+};
+
+const extractChatJson = (rawText: string): AiChatParsed | null => {
+    try {
+        const cleaned = rawText
+            .replace(/^```(?:json)?\s*/i, "")
+            .replace(/\s*```$/i, "")
+            .trim();
+        const start = cleaned.indexOf("{");
+        const end = cleaned.lastIndexOf("}");
+        if (start === -1 || end === -1 || end <= start) return null;
+        const parsed = JSON.parse(cleaned.slice(start, end + 1)) as {
+            reply?: unknown;
+            recommendedProductIds?: unknown;
+        };
+        if (typeof parsed.reply !== "string" || !parsed.reply.trim()) {
+            return null;
+        }
+        const ids = Array.isArray(parsed.recommendedProductIds)
+            ? parsed.recommendedProductIds
+                  .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+                  .slice(0, 3)
+            : [];
+        return {
+            reply: parsed.reply.trim(),
+            recommendedProductIds: ids,
+        };
+    } catch {
+        return null;
+    }
+};
+
+/**
+ * Smart conversational fallback if the external LLM is temporarily unreachable.
+ */
+const buildConversationalFallback = (
+    message: string,
+    ctx: MarketplaceContext,
+    budget?: number
+): AiChatParsed => {
+    const lower = message.toLowerCase().trim();
+
+    if (/^(hi|hey|hello|yo|hola|salam|assalamu|good\s+(morning|evening|afternoon))\b/.test(lower)) {
+        return {
+            reply: `Hey there! Welcome to PixelMart. We currently have ${ctx.products.length} curated digital products across ${ctx.categories.length} categories. Tell me what you're building or ask about our active coupons, creators, or pricing!`,
+            recommendedProductIds: [],
+        };
+    }
+
+    if (lower.includes("coupon") || lower.includes("discount") || lower.includes("promo")) {
+        if (ctx.activeCoupons.length > 0) {
+            const list = ctx.activeCoupons
+                .map((c) => `${c.code} (${c.discountPercent}% off ${c.categoryName})`)
+                .join(", ");
+            return {
+                reply: `Here are the currently active PixelMart coupon codes you can apply at checkout: ${list}.`,
+                recommendedProductIds: [],
+            };
+        }
+        return {
+            reply: "There are no active promo coupons right now, though several products already have direct sale discounts!",
+            recommendedProductIds: [],
+        };
+    }
+
+    if (lower.includes("seller") || lower.includes("creator") || lower.includes("payout") || lower.includes("commission")) {
+        const verifiedNames = ctx.creators
+            .filter((c) => c.isVerified)
+            .map((c) => c.storeName)
+            .join(", ");
+        return {
+            reply: `PixelMart creators keep 90% of every verified sale (10% platform fee). Buyers can apply anytime via the "Become a Seller" page.${
+                verifiedNames ? ` Featured verified studios include ${verifiedNames}.` : ""
+            }`,
+            recommendedProductIds: [],
+        };
+    }
+
+    const tokens = lower.split(/[^a-z0-9]+/).filter((t) => t.length >= 2);
+    const scored = ctx.products.map((prod) => {
         let score = 0;
         const haystack = [
             prod.title,
             prod.categoryName,
             prod.shortDescription,
             prod.fileType,
+            prod.sellerName,
             ...(prod.tags || []),
         ]
             .join(" ")
@@ -64,71 +289,30 @@ const buildSmartFallback = (
             if (prod.tags?.some((tag) => tag.toLowerCase().includes(token))) score += 4;
             if (haystack.includes(token)) score += 2;
         }
-
-        if (budget !== undefined && prod.effectivePrice <= budget) {
-            score += 3;
-        }
-
-        // Tie-breaker by popularity & rating
-        score += (prod.averageRating || 0) * 0.4 + Math.min(prod.totalSales || 0, 200) * 0.01;
-
+        if (budget !== undefined && prod.effectivePrice <= budget) score += 3;
+        score += (prod.averageRating || 0) * 0.3 + Math.min(prod.totalSales || 0, 200) * 0.005;
         return { prod, score };
     });
 
     scored.sort((a, b) => b.score - a.score);
-    const topPicks = scored.slice(0, 3);
+    const topPicks = scored.slice(0, 3).map((s) => s.prod);
 
     return {
-        summary: `Here are the top ${topPicks.length} PixelMart digital assets matched to "${query}".`,
-        recommendations: topPicks.map(({ prod }) => ({
-            productId: prod._id,
-            reason: `Strong match in ${prod.categoryName} (${prod.fileType}, $${prod.effectivePrice.toFixed(
-                2
-            )}) with ${prod.totalSales} verified sales and ${
-                prod.averageRating > 0 ? `${prod.averageRating.toFixed(1)}★ rating` : "curated quality"
-            }.`,
-        })),
+        reply: `Based on our live catalog of ${ctx.products.length} approved digital assets, here are the best matches for your request:`,
+        recommendedProductIds: topPicks.map((p) => p._id),
     };
 };
 
-const extractJsonBlock = (rawText: string): AiParsedResponse | null => {
-    try {
-        const cleaned = rawText
-            .replace(/^```(?:json)?\s*/i, "")
-            .replace(/\s*```$/i, "")
-            .trim();
-        const start = cleaned.indexOf("{");
-        const end = cleaned.lastIndexOf("}");
-        if (start === -1 || end === -1 || end <= start) return null;
-        const parsed = JSON.parse(cleaned.slice(start, end + 1)) as Partial<AiParsedResponse>;
-        if (!Array.isArray(parsed.recommendations)) return null;
-        return {
-            summary:
-                typeof parsed.summary === "string" && parsed.summary.trim()
-                    ? parsed.summary.trim()
-                    : "Recommended digital products based on your goal.",
-            recommendations: parsed.recommendations
-                .filter(
-                    (item): item is AiRecommendationPick =>
-                        Boolean(item) &&
-                        typeof item.productId === "string" &&
-                        typeof item.reason === "string"
-                )
-                .slice(0, 4),
-        };
-    } catch {
-        return null;
-    }
-};
-
 /**
- * Calls Gemini or OpenAI REST API using backend env variable (`AI_API_KEY` or `GEMINI_API_KEY`).
+ * Calls Google Gemini (`gemini-3.5-flash-lite`) or OpenAI with full live backend
+ * context and multi-turn conversation history.
  */
-const fetchAiRecommendations = async (
-    query: string,
-    catalog: CatalogProduct[],
+const callLlmWithContext = async (
+    message: string,
+    history: ChatMessageInput[],
+    ctx: MarketplaceContext,
     budget?: number
-): Promise<AiParsedResponse | null> => {
+): Promise<AiChatParsed | null> => {
     const apiKey = (
         process.env.AI_API_KEY ||
         process.env.GEMINI_API_KEY ||
@@ -137,34 +321,56 @@ const fetchAiRecommendations = async (
 
     if (!apiKey) return null;
 
-    const compactCatalog = catalog.map((p) => ({
-        id: p._id,
-        title: p.title,
-        category: p.categoryName,
-        price: p.effectivePrice,
-        fileType: p.fileType,
-        rating: p.averageRating,
-        sales: p.totalSales,
-        tags: p.tags,
-        summary: p.shortDescription,
-    }));
+    const compactSnapshot = {
+        platform: {
+            name: "PixelMart",
+            description: "Multi-vendor Digital Product Marketplace for UI kits, templates, source code, icons, presentation decks, and e-books.",
+            sellerPayoutSplit: "90% Creator / 10% Platform commission",
+            payments: "Stripe Checkout with backend-verified orders, instant protected downloads, and printable product-wise Pay Slips",
+            reviewsPolicy: "Verified purchasers only (1 review per purchased product; sellers cannot review their own products)",
+            howToSell: "Register as a Buyer and submit an application on /become-a-seller for Admin approval",
+            totalApprovedProducts: ctx.products.length,
+            totalVerifiedReviews: ctx.totalVerifiedReviews,
+        },
+        categories: ctx.categories,
+        activeCoupons: ctx.activeCoupons,
+        creators: ctx.creators,
+        approvedProducts: ctx.products.map((p) => ({
+            id: p._id,
+            title: p.title,
+            category: p.categoryName,
+            seller: p.sellerName,
+            price: p.effectivePrice,
+            regularPrice: p.price,
+            fileType: p.fileType,
+            fileSize: p.fileSize,
+            version: p.version,
+            rating: p.averageRating,
+            sales: p.totalSales,
+            tags: p.tags,
+            summary: p.shortDescription,
+        })),
+    };
 
-    const prompt = [
-        "You are PixelMart's Digital Asset Concierge.",
-        `User request: "${query}"`,
-        budget !== undefined ? `Preferred max budget: $${budget}` : "",
-        "Select up to 3 real products ONLY from the JSON catalog below that best fit the user's request.",
-        'Return STRICT JSON only (no markdown fences) in this exact format: {"summary":"1-2 sentence overview","recommendations":[{"productId":"exact_id","reason":"1 concise sentence explaining why this product fits"}]}',
-        `Catalog: ${JSON.stringify(compactCatalog)}`,
-    ]
-        .filter(Boolean)
-        .join("\n");
+    const systemInstruction = [
+        "You are PixelMart AI, a friendly, concise, expert marketplace assistant grounded strictly in live PixelMart backend data.",
+        "Use ONLY facts from the LIVE_BACKEND_DATA JSON below. Never invent products, prices, coupons, or creators.",
+        "Conversation rules:",
+        "1. If the user simply greets you (e.g., 'hey', 'hi', 'hello'), reply warmly and briefly ask what they are building or looking for, and return an EMPTY recommendedProductIds array [].",
+        "2. If the user asks about coupons, categories, verified creators, seller payouts, Stripe checkout, or marketplace rules, answer accurately using LIVE_BACKEND_DATA. Leave recommendedProductIds [] unless specific products help.",
+        "3. If the user asks for product suggestions, recommendations, comparisons, or mentions a project/stack/budget, write a helpful 2-3 sentence conversational answer AND include up to 3 exact product IDs from approvedProducts in recommendedProductIds.",
+        '4. ALWAYS respond in STRICT JSON (no markdown fences) matching: {"reply": "string", "recommendedProductIds": ["exact_id_1"]}',
+        `LIVE_BACKEND_DATA: ${JSON.stringify(compactSnapshot)}`,
+    ].join("\n");
+
+    const recentHistory = history.slice(-6);
+    const userPrompt =
+        budget !== undefined ? `${message} (Preferred max budget: $${budget})` : message;
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 12000);
+    const timeout = setTimeout(() => controller.abort(), 18000);
 
     try {
-        // OpenAI-compatible key (starts with sk-)
         if (apiKey.startsWith("sk-")) {
             const res = await fetch("https://api.openai.com/v1/chat/completions", {
                 method: "POST",
@@ -174,55 +380,70 @@ const fetchAiRecommendations = async (
                 },
                 body: JSON.stringify({
                     model: process.env.AI_MODEL || "gpt-4o-mini",
-                    temperature: 0.3,
+                    temperature: 0.4,
                     response_format: { type: "json_object" },
                     messages: [
-                        {
-                            role: "system",
-                            content:
-                                "You recommend digital marketplace products in strict JSON format.",
-                        },
-                        { role: "user", content: prompt },
+                        { role: "system", content: systemInstruction },
+                        ...recentHistory.map((m) => ({
+                            role: m.role,
+                            content: m.content,
+                        })),
+                        { role: "user", content: userPrompt },
                     ],
                 }),
                 signal: controller.signal,
             });
-
             if (!res.ok) return null;
             const data = (await res.json()) as {
                 choices?: Array<{ message?: { content?: string } }>;
             };
-            const text = data.choices?.[0]?.message?.content || "";
-            return extractJsonBlock(text);
+            return extractChatJson(data.choices?.[0]?.message?.content || "");
         }
 
-        // Default: Google Gemini REST API
-        const geminiModel = process.env.AI_MODEL || "gemini-2.5-flash";
+        // Default: Google Gemini REST API (`gemini-3.5-flash-lite`)
+        const geminiModel = process.env.AI_MODEL || "gemini-3.5-flash-lite";
         const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
             geminiModel
         )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+        const contents = [
+            ...recentHistory.map((m) => ({
+                role: m.role === "assistant" ? "model" : "user",
+                parts: [{ text: m.content }],
+            })),
+            {
+                role: "user",
+                parts: [{ text: userPrompt }],
+            },
+        ];
 
         const res = await fetch(geminiUrl, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-                contents: [{ parts: [{ text: prompt }] }],
+                systemInstruction: {
+                    parts: [{ text: systemInstruction }],
+                },
+                contents,
                 generationConfig: {
-                    temperature: 0.3,
+                    temperature: 0.4,
                     responseMimeType: "application/json",
                 },
             }),
             signal: controller.signal,
         });
 
-        if (!res.ok) return null;
+        if (!res.ok) {
+            return null;
+        }
+
         const data = (await res.json()) as {
             candidates?: Array<{
                 content?: { parts?: Array<{ text?: string }> };
             }>;
         };
         const text = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
-        return extractJsonBlock(text);
+        return extractChatJson(text);
     } catch {
         return null;
     } finally {
@@ -231,8 +452,69 @@ const fetchAiRecommendations = async (
 };
 
 /**
- * POST /api/ai/recommendations
- * Public / Authenticated AI Product Recommender grounded in live approved MongoDB catalog.
+ * 1. Public: Multi-turn Backend-Aware AI Chatbot (`POST /api/ai/chat`)
+ */
+export const chatWithPixelMartAi = async (
+    req: Request,
+    res: Response,
+    next: NextFunction
+): Promise<void> => {
+    try {
+        const message = String(req.body?.message || req.body?.query || "").trim();
+        const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+        const budgetRaw = req.body?.budget;
+        const budget =
+            budgetRaw !== undefined && budgetRaw !== null && budgetRaw !== ""
+                ? Number(budgetRaw)
+                : undefined;
+
+        if (message.length < 1 || message.length > 600) {
+            throw new ApiError(400, "Please enter a message (1 to 600 characters).");
+        }
+
+        const history: ChatMessageInput[] = rawHistory
+            .filter(
+                (m: unknown): m is ChatMessageInput =>
+                    Boolean(m) &&
+                    typeof m === "object" &&
+                    ((m as ChatMessageInput).role === "user" ||
+                        (m as ChatMessageInput).role === "assistant") &&
+                    typeof (m as ChatMessageInput).content === "string"
+            )
+            .slice(-8);
+
+        const ctx = await loadMarketplaceContext();
+        const productMap = new Map(ctx.products.map((p) => [p._id, p]));
+
+        let parsed = await callLlmWithContext(message, history, ctx, budget);
+        let source: "ai" | "smart-fallback" = "ai";
+
+        if (!parsed) {
+            parsed = buildConversationalFallback(message, ctx, budget);
+            source = "smart-fallback";
+        }
+
+        // Strict anti-hallucination hydration: only attach verified MongoDB products
+        const recommendedProducts = parsed.recommendedProductIds
+            .map((id) => productMap.get(id))
+            .filter((p): p is CatalogProduct => Boolean(p))
+            .slice(0, 3);
+
+        res.status(200).json({
+            success: true,
+            data: {
+                reply: parsed.reply,
+                source,
+                products: recommendedProducts,
+            },
+        });
+    } catch (error) {
+        next(error);
+    }
+};
+
+/**
+ * 2. Public: Backward-compatible AI Product Recommendations (`POST /api/ai/recommendations`)
  */
 export const getAiProductRecommendations = async (
     req: Request,
@@ -241,119 +523,49 @@ export const getAiProductRecommendations = async (
 ): Promise<void> => {
     try {
         const query = String(req.body?.query || "").trim();
-        const rawBudget = req.body?.budget;
-        const parsedBudget =
-            rawBudget !== undefined && rawBudget !== "" && rawBudget !== null
-                ? Number(rawBudget)
+        const budgetRaw = req.body?.budget;
+        const budget =
+            budgetRaw !== undefined && budgetRaw !== null && budgetRaw !== ""
+                ? Number(budgetRaw)
                 : undefined;
 
-        if (query.length < 2 || query.length > 300) {
+        if (query.length < 2 || query.length > 400) {
             throw new ApiError(
                 400,
-                "Please enter a recommendation prompt between 2 and 300 characters."
+                "Please enter a search prompt between 2 and 400 characters."
             );
         }
 
-        if (parsedBudget !== undefined && (Number.isNaN(parsedBudget) || parsedBudget < 0)) {
-            throw new ApiError(400, "Budget must be a valid non-negative number.");
-        }
+        const ctx = await loadMarketplaceContext();
+        const productMap = new Map(ctx.products.map((p) => [p._id, p]));
 
-        const { products } = getCollections();
-        const dbProducts = await products
-            .find(
-                { status: "approved" },
-                { projection: { privateFileKey: 0 } }
-            )
-            .sort({ totalSales: -1, averageRating: -1 })
-            .limit(40)
-            .toArray();
-
-        const catalog: CatalogProduct[] = dbProducts.map((p) => {
-            const effectivePrice =
-                typeof p.discountPrice === "number" &&
-                p.discountPrice > 0 &&
-                p.discountPrice < p.price
-                    ? p.discountPrice
-                    : p.price;
-
-            return {
-                _id: p._id.toString(),
-                title: String(p.title),
-                categoryName: String(p.categoryName || ""),
-                categorySlug: String(p.categorySlug || ""),
-                shortDescription: String(p.shortDescription || ""),
-                thumbnail: String(p.thumbnail || ""),
-                sellerId: String(p.sellerId || ""),
-                sellerName: String(p.sellerName || ""),
-                fileType: String(p.fileType || "ZIP"),
-                fileSize: String(p.fileSize || ""),
-                price: Number(p.price || 0),
-                discountPrice:
-                    typeof p.discountPrice === "number" ? p.discountPrice : null,
-                effectivePrice,
-                tags: Array.isArray(p.tags) ? p.tags.map(String) : [],
-                averageRating: Number(p.averageRating || 0),
-                reviewCount: Number(p.reviewCount || 0),
-                totalSales: Number(p.totalSales || 0),
-            };
-        });
-
-        if (catalog.length === 0) {
-            res.status(200).json({
-                success: true,
-                source: "catalog-empty",
-                summary: "No approved products are currently available to recommend.",
-                data: [],
-            });
-            return;
-        }
-
-        const catalogMap = new Map(catalog.map((p) => [p._id, p]));
-
-        // Try live AI model first; fall back cleanly to smart catalog matcher if unavailable
-        let aiResult = await fetchAiRecommendations(query, catalog, parsedBudget);
+        let parsed = await callLlmWithContext(query, [], ctx, budget);
         let source: "ai" | "smart-fallback" = "ai";
 
-        if (!aiResult || aiResult.recommendations.length === 0) {
-            aiResult = buildSmartFallback(query, catalog, parsedBudget);
+        if (!parsed) {
+            parsed = buildConversationalFallback(query, ctx, budget);
             source = "smart-fallback";
         }
 
-        // Hydrate recommendations strictly with verified real products from MongoDB
-        const hydrated = aiResult.recommendations
-            .map((pick) => {
-                const product = catalogMap.get(pick.productId);
-                if (!product) return null;
-                return {
-                    product,
-                    reason: pick.reason,
-                };
-            })
-            .filter((entry): entry is { product: CatalogProduct; reason: string } =>
-                Boolean(entry)
-            );
-
-        // If AI hallucinated invalid IDs, guarantee valid real recommendations via fallback
-        const finalItems =
-            hydrated.length > 0
-                ? hydrated
-                : buildSmartFallback(query, catalog, parsedBudget)
-                      .recommendations.map((pick) => {
-                          const product = catalogMap.get(pick.productId);
-                          return product ? { product, reason: pick.reason } : null;
-                      })
-                      .filter(
-                          (
-                              entry
-                          ): entry is { product: CatalogProduct; reason: string } =>
-                              Boolean(entry)
-                      );
+        const recommendations = parsed.recommendedProductIds
+            .map((id) => productMap.get(id))
+            .filter((p): p is CatalogProduct => Boolean(p))
+            .slice(0, 3)
+            .map((product) => ({
+                reason: `${product.categoryName} (${product.fileType}, $${product.effectivePrice.toFixed(
+                    2
+                )}) — ${product.totalSales} verified sales.`,
+                product,
+            }));
 
         res.status(200).json({
             success: true,
-            source,
-            summary: aiResult.summary,
-            data: finalItems,
+            data: {
+                query,
+                summary: parsed.reply,
+                source,
+                recommendations,
+            },
         });
     } catch (error) {
         next(error);

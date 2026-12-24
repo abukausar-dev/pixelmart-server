@@ -910,8 +910,28 @@ export const getAdminSellerApplications = async (
 
         const filterQuery: Record<string, unknown> =
             status === "all"
-                ? { "sellerApplication.status": { $in: ["pending", "approved", "rejected"] } }
-                : { "sellerApplication.status": status };
+                ? {
+                      $or: [
+                          {
+                              "sellerApplication.status": {
+                                  $in: ["pending", "approved", "rejected"],
+                              },
+                          },
+                          {
+                              "sellerVerification.badgeStatus": {
+                                  $in: ["pending", "verified", "rejected"],
+                              },
+                          },
+                      ],
+                  }
+                : status === "pending"
+                  ? {
+                        $or: [
+                            { "sellerApplication.status": "pending" },
+                            { "sellerVerification.badgeStatus": "pending" },
+                        ],
+                    }
+                  : { "sellerApplication.status": status };
 
         const { users } = getCollections();
 

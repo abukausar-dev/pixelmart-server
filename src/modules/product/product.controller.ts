@@ -37,12 +37,15 @@ export const getApprovedProducts = async (
         // Base filter: Public users ONLY see approved products
         const andConditions: Record<string, unknown>[] = [{ status: "approved" }];
 
-        // Search by product title, shortDescription, fullDescription, or tags
+        // Search by product title, creator, category, asset type, description, or tags
         if (q && q.trim()) {
             const safeRegex = escapeRegex(q.trim());
             andConditions.push({
                 $or: [
                     { title: { $regex: safeRegex, $options: "i" } },
+                    { sellerName: { $regex: safeRegex, $options: "i" } },
+                    { categoryName: { $regex: safeRegex, $options: "i" } },
+                    { fileType: { $regex: safeRegex, $options: "i" } },
                     { shortDescription: { $regex: safeRegex, $options: "i" } },
                     { fullDescription: { $regex: safeRegex, $options: "i" } },
                     { tags: { $elemMatch: { $regex: safeRegex, $options: "i" } } },
@@ -275,6 +278,25 @@ export const createProduct = async (
             throw new ApiError(400, "All required product fields must be provided.");
         }
 
+        const PERMITTED_FILE_TYPES = new Set([
+            "ZIP",
+            "FIG",
+            "PDF",
+            "TSX",
+            "SVG",
+            "PSD",
+            "AI",
+            "MP4",
+            "PNG",
+        ]);
+        const normalizedFileType = fileType.trim().toUpperCase();
+        if (!PERMITTED_FILE_TYPES.has(normalizedFileType)) {
+            throw new ApiError(
+                400,
+                `Unsupported file type "${normalizedFileType}". Permitted formats: ${Array.from(PERMITTED_FILE_TYPES).join(", ")}.`
+            );
+        }
+
         const numericPrice = Number(price);
         if (Number.isNaN(numericPrice) || numericPrice <= 0) {
             throw new ApiError(400, "Regular price must be greater than 0.");
@@ -310,7 +332,7 @@ export const createProduct = async (
             thumbnail: thumbnail.trim(),
             previewImages: Array.isArray(previewImages) ? previewImages : [],
             privateFileKey: privateFileKey.trim(),
-            fileType: fileType.trim().toUpperCase(),
+            fileType: normalizedFileType,
             fileSize: fileSize.trim(),
             price: numericPrice,
             discountPrice: numericDiscount,
@@ -423,7 +445,26 @@ export const updateSellerProduct = async (
         if (tags !== undefined) updateFields.tags = tags;
 
         if (price !== undefined) {
-            const numericPrice = Number(price);
+            const PERMITTED_FILE_TYPES = new Set([
+            "ZIP",
+            "FIG",
+            "PDF",
+            "TSX",
+            "SVG",
+            "PSD",
+            "AI",
+            "MP4",
+            "PNG",
+        ]);
+        const normalizedFileType = fileType.trim().toUpperCase();
+        if (!PERMITTED_FILE_TYPES.has(normalizedFileType)) {
+            throw new ApiError(
+                400,
+                `Unsupported file type "${normalizedFileType}". Permitted formats: ${Array.from(PERMITTED_FILE_TYPES).join(", ")}.`
+            );
+        }
+
+        const numericPrice = Number(price);
             const numericDiscount =
                 discountPrice !== undefined && discountPrice !== "" && Number(discountPrice) > 0
                     ? Number(discountPrice)
@@ -469,7 +510,10 @@ export const updateSellerProduct = async (
 };
 
 /**
- * 7. Seller: Delete own product
+ * 7. Seller: Delete or Archive own product
+ * - Explicit `?mode=archive` archives the product directly.
+ * - If the product has existing paid orders, safely archives it instead of hard-deleting
+ *   so Buyer purchase history and protected downloads remain intact.
  */
 export const deleteSellerProduct = async (
     req: Request,
@@ -478,23 +522,53 @@ export const deleteSellerProduct = async (
 ): Promise<void> => {
     try {
         const id = String(req.params.id);
+        const forceArchive =
+            String(req.query.mode || "").toLowerCase() === "archive" ||
+            req.body?.archive === true;
+
         if (!ObjectId.isValid(id)) {
             throw new ApiError(400, "Invalid product ID.");
         }
 
-        const { products } = getCollections();
+        const { products, orders } = getCollections();
         const existing = await products.findOne({ _id: new ObjectId(id) });
         if (!existing) {
             throw new ApiError(404, "Product not found.");
         }
 
         if (existing.sellerId !== req.user!._id) {
-            throw new ApiError(403, "Forbidden: You can only delete your own products.");
+            throw new ApiError(403, "Forbidden: You can only delete or archive your own products.");
+        }
+
+        const hasPaidOrders = await orders.findOne(
+            { "items.productId": id, paymentStatus: "paid" },
+            { projection: { _id: 1 } }
+        );
+
+        if (forceArchive || hasPaidOrders) {
+            await products.updateOne(
+                { _id: new ObjectId(id) },
+                {
+                    $set: {
+                        status: "archived",
+                        updatedAt: new Date(),
+                    },
+                }
+            );
+            res.status(200).json({
+                success: true,
+                archived: true,
+                message: forceArchive
+                    ? "Product archived successfully."
+                    : "Product has existing paid orders and was safely archived to preserve Buyer download access.",
+            });
+            return;
         }
 
         await products.deleteOne({ _id: new ObjectId(id) });
         res.status(200).json({
             success: true,
+            archived: false,
             message: "Product deleted successfully.",
         });
     } catch (error) {
@@ -570,10 +644,13 @@ export const moderateProduct = async (
 ): Promise<void> => {
     try {
         const id = String(req.params.id);
-        const { action, rejectionReason } = req.body as {
-            action: "approved" | "rejected" | "archived" | "delete";
-            rejectionReason?: string;
-        };
+        const rawAction = req.body?.action || req.body?.status;
+        const action = String(rawAction || "").trim() as
+            | "approved"
+            | "rejected"
+            | "archived"
+            | "delete";
+        const rejectionReason = req.body?.rejectionReason as string | undefined;
 
         if (!ObjectId.isValid(id)) {
             throw new ApiError(400, "Invalid product ID.");

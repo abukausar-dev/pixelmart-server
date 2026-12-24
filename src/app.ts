@@ -9,6 +9,7 @@ import userRoutes from "./modules/user/user.routes.js";
 import reviewRoutes from "./modules/review/review.routes.js";
 import orderRoutes from "./modules/order/order.routes.js";
 import paymentRoutes from "./modules/payment/payment.routes.js";
+import dashboardRoutes from "./modules/dashboard/dashboard.routes.js";
 
 const app: Application = express();
 
@@ -76,6 +77,7 @@ app.use("/api/users", userRoutes);
 app.use("/api/reviews", reviewRoutes);
 app.use("/api/orders", orderRoutes);
 app.use("/api/payments", paymentRoutes);
+app.use("/api/dashboard", dashboardRoutes);
 
 // 404 & Global Error Handlers (must always be registered last)
 app.use(notFoundHandler);

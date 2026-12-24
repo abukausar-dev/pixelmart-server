@@ -355,12 +355,58 @@ export const getMyPurchases = async (
 ): Promise<void> => {
     try {
         const buyerId = req.user!._id;
-        const { orders, products } = getCollections();
+        const { orders, products, payments } = getCollections();
 
         const userOrders = await orders
             .find({ buyerId })
             .sort({ createdAt: -1 })
             .toArray();
+
+        const orderIds = userOrders.map((o) => o._id.toString());
+
+        // Fetch sanitized payment receipts for these orders (for Buyer Payment History & Pay Slip)
+        const paymentMap = new Map<
+            string,
+            {
+                transactionId: string;
+                gateway: string;
+                currency: string;
+                status: string;
+                validatedAt: Date | null;
+            }
+        >();
+
+        if (orderIds.length > 0) {
+            const paymentDocs = await payments
+                .find(
+                    { orderId: { $in: orderIds } },
+                    {
+                        projection: {
+                            orderId: 1,
+                            transactionId: 1,
+                            gateway: 1,
+                            currency: 1,
+                            status: 1,
+                            validatedAt: 1,
+                        },
+                    }
+                )
+                .sort({ createdAt: -1 })
+                .toArray();
+
+            for (const p of paymentDocs) {
+                const key = String(p.orderId);
+                if (!paymentMap.has(key)) {
+                    paymentMap.set(key, {
+                        transactionId: String(p.transactionId || ""),
+                        gateway: String(p.gateway || "stripe"),
+                        currency: String(p.currency || "USD"),
+                        status: String(p.status || "pending"),
+                        validatedAt: p.validatedAt ? new Date(p.validatedAt) : null,
+                    });
+                }
+            }
+        }
 
         // Collect all referenced product IDs to enrich with latest version & updateNotes (Opt 5)
         const allProductIds = Array.from(
@@ -410,6 +456,7 @@ export const getMyPurchases = async (
 
         const enrichedOrders = userOrders.map((order) => ({
             ...order,
+            payment: paymentMap.get(order._id.toString()) || null,
             items: ((order.items as Array<Record<string, unknown>>) || []).map(
                 (item) => {
                     const meta = productMetaMap.get(String(item.productId));

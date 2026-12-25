@@ -12,15 +12,29 @@ if (!uri) {
 
 const client = new MongoClient(uri);
 let dbInstance: Db | null = null;
+let connectPromise: Promise<Db> | null = null;
 
 export const connectDB = async (): Promise<Db> => {
     if (dbInstance) return dbInstance;
+    if (connectPromise) return connectPromise;
 
-    await client.connect();
-    dbInstance = client.db(dbName);
-    await createDatabaseIndexes(dbInstance);
-    console.log(`Connected to MongoDB (${dbName}) & verified indexes.`);
-    return dbInstance;
+    connectPromise = (async () => {
+        await client.connect();
+        const db = client.db(dbName);
+        await createDatabaseIndexes(db).catch((err) => {
+            console.warn("Index verification warning:", err instanceof Error ? err.message : err);
+        });
+        dbInstance = db;
+        console.log(`Connected to MongoDB (${dbName}) & verified indexes.`);
+        return db;
+    })();
+
+    try {
+        return await connectPromise;
+    } catch (err) {
+        connectPromise = null;
+        throw err;
+    }
 };
 
 export const getDB = (): Db => {

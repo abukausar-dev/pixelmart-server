@@ -3,6 +3,7 @@ import type { Application, Request, Response } from "express";
 import cors from "cors";
 import { notFoundHandler, globalErrorHandler } from "./middlewares/error.middleware.js";
 import { verifyAdmin, verifyToken } from "./middlewares/auth.middleware.js";
+import { connectDB } from "./config/db.js";
 import productRoutes from "./modules/product/product.routes.js";
 import categoryRoutes from "./modules/category/category.routes.js";
 import userRoutes from "./modules/user/user.routes.js";
@@ -60,6 +61,16 @@ app.get("/api/health", (_req: Request, res: Response) => {
         status: "healthy",
         uptime: process.uptime(),
     });
+});
+
+// Ensure MongoDB connection is initialized on serverless cold starts (Vercel Functions)
+app.use("/api", async (_req: Request, _res: Response, next) => {
+    try {
+        await connectDB();
+        next();
+    } catch (error) {
+        next(error);
+    }
 });
 
 // Protected middleware smoke-test routes

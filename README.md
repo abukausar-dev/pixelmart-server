@@ -2,8 +2,8 @@
 
 **PixelMart** is a curated multi-vendor Digital Product Marketplace (Assignment-10_CAT_0006) where independent creators sell UI kits, website templates, source-code packages, vector graphics, guides, and presentation kits with backend-verified Stripe checkout and protected instant digital downloads.
 
-- **Live API URL:** `https://pixelmart-server.onrender.com` *(update after Render deployment)*
-- **Live Client URL:** `https://pixelmart-client.vercel.app` *(update after Vercel deployment)*
+- **Live API URL:** https://pixelmart-server-sepia.vercel.app
+- **Live Client URL:** https://pixelmart-client-rho.vercel.app
 
 ---
 
@@ -15,7 +15,7 @@
 - **Challenge 3 — Pure MongoDB Aggregation Pipelines:** `/api/dashboard/buyer`, `/api/dashboard/seller`, and `/api/dashboard/admin` compute all KPIs, 90/10 creator earnings, monthly revenue charts, user registration trends, and category distributions directly in MongoDB.
 - **Challenge 4 — BetterAuth JWKS → Express JWT Verification:** Stateless cryptographic JWT verification backed by live MongoDB user & `blocked` status validation.
 - **Backend-Verified Stripe Checkout:** Authoritative server-side cart pricing, embedded category coupon validation (`categories.coupons[]`), idempotent `totalSales` & coupon usage increment, sanitized `payments` audit logs (zero card secrets), and ownership-verified protected downloads (`GET /api/products/:id/download`).
-- **AI Product Recommendation Engine:** `POST /api/ai/recommendations` grounds Gemini 2.5 Flash (or OpenAI) in live approved MongoDB catalog items with anti-hallucination ID hydration and a deterministic smart fallback.
+- **AI Product Concierge & Multi-Turn Chatbot:** `POST /api/ai/chat` and `POST /api/ai/recommendations` ground Gemini 3.5 Flash Lite (or OpenAI) in live approved MongoDB products, active categories, coupons, and verified creators with anti-hallucination ID hydration and a deterministic fallback.
 - **5 Optional Differentiators (Embedded — Zero Extra Collections):** Wishlist (`users.wishlist[]`), 3-Product Compare, Category Coupons (`categories.coupons[]`), Verified Creator Badges (`users.sellerVerification`), and Product Version Update Notes (`products.updateNotes[]`).
 
 ---

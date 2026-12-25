@@ -1,6 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "version": 2,
+  "installCommand": "pnpm install --prod=false",
   "buildCommand": "pnpm build",
   "rewrites": [
     {

@@ -87,6 +87,11 @@ export const getFeaturedCreators = async (
                     },
                 },
                 {
+                    $match: {
+                        publishedProductCount: { $gte: 1 },
+                    },
+                },
+                {
                     $sort: {
                         isVerified: -1,
                         publishedProductCount: -1,

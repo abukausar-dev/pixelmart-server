@@ -157,23 +157,46 @@ export const getHomeProductSections = async (
         const { products } = getCollections();
         const publicProjection = { projection: { privateFileKey: 0 } };
 
-        const [featured, trending, recent] = await Promise.all([
-            products
-                .find({ status: "approved" }, publicProjection)
-                .sort({ averageRating: -1, createdAt: -1 })
-                .limit(6)
-                .toArray(),
-            products
+        const featured = await products
+            .find({ status: "approved" }, publicProjection)
+            .sort({ averageRating: -1, createdAt: -1 })
+            .limit(6)
+            .toArray();
+
+        const featuredIds = featured.map((p) => p._id);
+
+        let trending = await products
+            .find(
+                { status: "approved", _id: { $nin: featuredIds } },
+                publicProjection
+            )
+            .sort({ totalSales: -1, averageRating: -1 })
+            .limit(3)
+            .toArray();
+
+        if (trending.length === 0) {
+            trending = await products
                 .find({ status: "approved" }, publicProjection)
                 .sort({ totalSales: -1, averageRating: -1 })
-                .limit(6)
-                .toArray(),
-            products
+                .limit(3)
+                .toArray();
+        }
+
+        const usedIds = [...featuredIds, ...trending.map((p) => p._id)];
+
+        let recent = await products
+            .find({ status: "approved", _id: { $nin: usedIds } }, publicProjection)
+            .sort({ createdAt: -1 })
+            .limit(3)
+            .toArray();
+
+        if (recent.length === 0) {
+            recent = await products
                 .find({ status: "approved" }, publicProjection)
                 .sort({ createdAt: -1 })
-                .limit(6)
-                .toArray(),
-        ]);
+                .limit(3)
+                .toArray();
+        }
 
         res.status(200).json({
             success: true,
